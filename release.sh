@@ -19,9 +19,11 @@ fi
 
 ./build.sh --universal
 
-# Refuse to publish anything that mentions this Mac: home folder path or account name.
+# Refuse to publish anything that mentions this Mac: home folder path or account name. The symbol
+# list is read whole before matching: piped into `grep -q`, which stops at the first match, nm failed
+# writing the rest and pipefail turned every match into a pass.
 if grep -rlaF -e "$HOME" -e "/Users/$USER" build/UsageTracker.app >/dev/null \
-    || nm -ap build/UsageTracker.app/Contents/MacOS/UsageTracker 2>/dev/null | grep -qF "$USER"; then
+    || [[ $(nm -ap build/UsageTracker.app/Contents/MacOS/UsageTracker 2>/dev/null) == *"$USER"* ]]; then
     echo "The app contains this Mac's home folder or username; not publishing." >&2
     exit 1
 fi
