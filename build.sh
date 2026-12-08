@@ -2,6 +2,8 @@
 # Builds UsageTracker.app into ./build.
 #   --universal  build for both Apple Silicon and Intel Macs (used for releases)
 #   --install    copy the app to /Applications and launch it
+# Set USAGETRACKER_SCRATCH to a folder (without spaces) to keep SwiftPM's build files there, for
+# places where it can't write its build database next to the package.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,6 +20,7 @@ done
 
 ARCH_FLAGS=""
 if $UNIVERSAL; then ARCH_FLAGS="--arch arm64 --arch x86_64"; fi
+if [[ -n "${USAGETRACKER_SCRATCH:-}" ]]; then ARCH_FLAGS="$ARCH_FLAGS --scratch-path $USAGETRACKER_SCRATCH"; fi
 swift build -c release $ARCH_FLAGS
 BIN=$(swift build -c release $ARCH_FLAGS --show-bin-path)
 

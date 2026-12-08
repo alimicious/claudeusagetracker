@@ -4,13 +4,15 @@ A tiny macOS menu bar app that shows your Claude Code usage: a little pixel masc
 
 > **Unofficial fan project.** Not affiliated with or endorsed by Anthropic. "Claude" and the Claude Code mascot belong to Anthropic.
 
-- **5-hour session ring:** usage against your limit (or your busiest past session), time until reset, burn rate and projected total
-- **Today / 7 days / 30 days** totals, shown as cost, tokens or a theoretical water estimate
-- **14-day chart** and an **active-hours heatmap**
-- **Breakdown by project or model** (temporary folders hidden by default)
-- **Notifications** for 80% / 100% of the session limit, window resets and a daily spend threshold
-- **Launch at login**
-- **Liquid Glass** styling on macOS 26 and later
+The panel has three cards:
+
+- **Live session:** what Claude is doing right now: the model, the session's title and project, a Running / Done / Idle pill, the current step in plain English ("Editing LogScanner.swift") with a clock, a strip of recent steps sized by how long each took, and the last finished steps. **Log** shows the transcript in Finder.
+- **5-hour session:** usage so far against your limit, as a field of cells that fills up coloured by project, with a percentage badge, the projects listed below, and when the window resets. **Match** lines the estimate up with the % and reset time on Claude's usage page.
+- **Usage forecast:** usage this week or month so far, a dashed forecast to the end with likely and possible ranges, markers where a model first appeared, and tiles for today, the projected total and the change since the newest model.
+
+Everything can be shown as cost, tokens or a theoretical water estimate. There are also **notifications** for 80% / 100% of the session limit, window resets and a daily spend threshold, and **launch at login**.
+
+The panel's layout follows three components from [affectUI](https://www.affectui.com) (Agent Monitor, Context Window and Token Forecast), built on Liquid Glass on macOS 26 and later, with a frosted look on older systems.
 
 ## About the water estimate
 

@@ -11,7 +11,7 @@ enum LabelMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// What the panel's numbers are shown in. The session ring's % stays cost-based either way,
+/// What the panel's numbers are shown in. The session percentage stays cost-based either way,
 /// since plan limits track compute cost rather than raw token counts.
 enum DisplayUnit: String, CaseIterable, Identifiable {
     case cost = "Cost"
@@ -36,8 +36,6 @@ enum DisplayUnit: String, CaseIterable, Identifiable {
     }
 
     func format(_ t: Totals) -> String { format(value(t)) }
-    /// The other unit, for secondary lines.
-    func secondary(_ t: Totals) -> String { self == .cost ? "\(Format.tokens(t.tokens)) tok" : Format.cost(t.cost) }
 }
 
 /// UserDefaults keys shared between the store and @AppStorage in the views.
@@ -51,9 +49,14 @@ enum Prefs {
 
 @MainActor
 final class UsageStore: ObservableObject {
+    static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+
     @Published private(set) var snapshot = UsageSnapshot()
     @Published private(set) var isLoading = false
     @Published var showSettings = false
+    @Published var showMatch = false
+    /// The panel draws its cards only while open, so hidden animations and clocks cost nothing.
+    @Published var panelVisible = false
     /// Draft values for the "Match Claude's usage page" form.
     @Published var matchPercent = 0.0
     @Published var matchReset = Date()
@@ -63,22 +66,22 @@ final class UsageStore: ObservableObject {
     private let scanner = LogScanner()
     private var hasLoaded = false
 
-    /// Claude Code counts as working if it logged a response in the last 90 seconds.
-    private var isWorking: Bool {
-        snapshot.activeBlock.map { Date().timeIntervalSince($0.lastActivity) < 90 } ?? false
-    }
+    /// Claude is working while its latest turn is still open.
+    private var isWorking: Bool { snapshot.live?.state() == .running }
 
     /// A static store for rendering the panel without a menu bar (see `--render`).
     init(preview: UsageSnapshot) {
         snapshot = preview
+        panelVisible = true
     }
 
     init() {
         Task {
             while !Task.isCancelled {
                 await refresh()
-                // Check more often while Claude is working so the mascot reacts quickly.
-                try? await Task.sleep(for: .seconds(isWorking ? 10 : 30))
+                // Keep up with each step while the panel is open; otherwise check often enough
+                // for the mascot to notice Claude starting and stopping.
+                try? await Task.sleep(for: .seconds(panelVisible ? (isWorking ? 5 : 30) : (isWorking ? 15 : 60)))
             }
         }
     }
@@ -97,6 +100,26 @@ final class UsageStore: ObservableObject {
     private var knownReset: Date? {
         let t = UserDefaults.standard.double(forKey: Prefs.knownReset)
         return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    /// What the menu bar shows next to the mascot.
+    var labelText: String? {
+        let s = snapshot
+        switch LabelMode(rawValue: UserDefaults.standard.string(forKey: "labelMode") ?? "") ?? .todayCost {
+        case .todayCost: return Format.cost(s.today.cost)
+        case .todayTokens: return Format.tokens(s.today.tokens)
+        case .todayWater: return Water.format(Water.liters(s.today))
+        case .session:
+            guard let b = s.activeBlock else { return "idle" }
+            return "\(Format.cost(b.totals.cost)) · \(Format.duration(b.end.timeIntervalSinceNow))"
+        case .iconOnly: return nil
+        }
+    }
+
+    /// Shows the live session's transcript in Finder.
+    func revealLog() {
+        guard let file = snapshot.live?.file else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
     }
 
     // MARK: - Matching Claude's usage page
@@ -196,10 +219,11 @@ final class UsageStore: ObservableObject {
 
 @main
 struct UsageTrackerApp: App {
-    @StateObject private var store = UsageStore()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     init() {
-        // Debug flags: `--dump` prints the current numbers, `--render <file.png>` saves the panel.
+        // Debug flags: `--dump` prints the current numbers, `--render <file.png>` saves the panel in
+        // light and dark, `--selftest` opens the real panel and prints its size.
         // Build flag: `--iconset <dir>` writes the app icon PNGs (see build.sh).
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--iconset"), i + 1 < args.count {
@@ -216,68 +240,58 @@ struct UsageTrackerApp: App {
             exit(0)
         }
         guard args.contains("--dump") else { return }
-        let done = DispatchSemaphore(value: 0)
-        Task.detached {
-            let s = await LogScanner().snapshot()
-            print("today: \(Format.cost(s.today.cost)) \(Format.tokens(s.today.tokens)) tokens, \(s.today.requests) requests")
-            print("7d:    \(Format.cost(s.week.cost)) \(Format.tokens(s.week.tokens)) tokens")
-            print("30d:   \(Format.cost(s.month.cost)) \(Format.tokens(s.month.tokens)) tokens")
-            if let b = s.activeBlock { print("session: \(Format.cost(b.totals.cost)), resets in \(Format.duration(b.end.timeIntervalSinceNow))") }
-            print("peak past session: \(Format.cost(s.peakBlockCost)), limit hit: \(s.limitHitCost.map(Format.cost) ?? "never")")
-            for m in s.models { print("  model \(m.name): \(Format.cost(m.totals.cost))") }
-            for p in s.projects { print("  project \(p.name)\(p.isTemporary ? " (temp)" : ""): \(Format.cost(p.totals.cost))") }
-            done.signal()
+        let s = Self.scan()
+        print("today: \(Format.cost(s.today.cost)) \(Format.tokens(s.today.tokens)) tokens, \(s.today.requests) requests")
+        print("7d:    \(Format.cost(s.week.cost)) \(Format.tokens(s.week.tokens)) tokens")
+        print("30d:   \(Format.cost(s.month.cost)) \(Format.tokens(s.month.tokens)) tokens")
+        if let b = s.activeBlock { print("session: \(Format.cost(b.totals.cost)), resets in \(Format.duration(b.end.timeIntervalSinceNow))") }
+        print("peak past session: \(Format.cost(s.peakBlockCost)), limit hit: \(s.limitHitCost.map(Format.cost) ?? "never")")
+        if let live = s.live {
+            print("live: \(live.state()) · \(Pricing.displayName(for: live.model)) · \(live.project) · \(live.steps.count) steps since \(live.start.formatted(date: .omitted, time: .shortened)) · \(Format.cost(live.totals.cost))")
+            for step in live.steps.suffix(3) { print("  step: \(step.label)") }
         }
-        done.wait()
+        for d in s.debuts { print("  debut \(d.model): \(d.date.formatted(date: .abbreviated, time: .omitted))") }
+        for p in s.blockProjects { print("  window project \(p.name)\(p.isTemporary ? " (temp)" : ""): \(Format.cost(p.totals.cost))") }
         exit(0)
     }
 
-    @MainActor private static func renderPanel(to path: String) {
+    private static func scan() -> UsageSnapshot {
         let done = DispatchSemaphore(value: 0)
         var snapshot = UsageSnapshot()
-        Task.detached { snapshot = await LogScanner().snapshot(); done.signal() }
-        done.wait()
-        let renderer = ImageRenderer(content: UsageView(store: UsageStore(preview: snapshot))
-            .environment(\.rendersOffscreen, true)
-            .background(Color(nsColor: .windowBackgroundColor)))
-        renderer.scale = 2
-        if let tiff = renderer.nsImage?.tiffRepresentation,
-           let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-            try? png.write(to: URL(fileURLWithPath: path))
+        let reset = UserDefaults.standard.double(forKey: Prefs.knownReset)
+        Task.detached {
+            snapshot = await LogScanner().snapshot(knownReset: reset > 0 ? Date(timeIntervalSince1970: reset) : nil)
+            done.signal()
         }
+        done.wait()
+        return snapshot
+    }
+
+    /// Draws the panel in light and dark side by side, on stand-in glass over a wallpaper.
+    @MainActor private static func renderPanel(to path: String) {
+        GlassPreview.render(PanelView(store: UsageStore(preview: scan())), width: PanelView.width, cornerRadius: 24, to: path)
     }
 
     var body: some Scene {
-        MenuBarExtra {
-            UsageView(store: store)
-        } label: {
-            MenuBarLabel(store: store, mascot: store.mascot)
-        }
-        .menuBarExtraStyle(.window)
+        Settings { EmptyView() }  // the real UI is the status item's own panel
     }
 }
 
-/// Its own view so mascot frame ticks only re-render the label, not the panel.
-private struct MenuBarLabel: View {
-    @ObservedObject var store: UsageStore
-    @ObservedObject var mascot: MascotAnimator
-    @AppStorage("labelMode") private var labelMode: LabelMode = .todayCost
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var controller: StatusController?
 
-    var body: some View {
-        Image(nsImage: ClaudeIcon.image(frame: mascot.frame))
-        if let text = labelText { Text(text) }
-    }
-
-    private var labelText: String? {
-        let s = store.snapshot
-        switch labelMode {
-        case .todayCost: return Format.cost(s.today.cost)
-        case .todayTokens: return Format.tokens(s.today.tokens)
-        case .todayWater: return Water.format(Water.liters(s.today))
-        case .session:
-            guard let b = s.activeBlock else { return "idle" }
-            return "\(Format.cost(b.totals.cost)) · \(Format.duration(b.end.timeIntervalSinceNow))"
-        case .iconOnly: return nil
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            let controller = StatusController(store: UsageStore())
+            self.controller = controller
+            guard CommandLine.arguments.contains("--selftest") else { return }
+            controller.toggle()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                MainActor.assumeIsolated {
+                    print(controller.summary)
+                    exit(0)
+                }
+            }
         }
     }
 }
@@ -300,5 +314,28 @@ enum Format {
     static func duration(_ seconds: TimeInterval) -> String {
         let m = max(0, Int(seconds) / 60)
         return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+    }
+
+    /// A running clock: 4:07, or 1:02:07 past an hour.
+    static func clock(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds))
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// A step's length: 0.4s, 12s, 2m 05s, 3h 12m.
+    static func short(_ seconds: TimeInterval) -> String {
+        if seconds < 10 { return String(format: "%.1fs", max(0, seconds)) }
+        let s = Int(seconds)
+        if s < 60 { return "\(s)s" }
+        if s < 3600 { return String(format: "%dm %02ds", s / 60, s % 60) }
+        return "\(s / 3600)h \(s / 60 % 60)m"
+    }
+
+    /// How long ago: 5m ago, 2h ago, 3d ago.
+    static func ago(_ seconds: TimeInterval) -> String {
+        let m = max(0, Int(seconds) / 60)
+        if m < 60 { return "\(max(1, m))m ago" }
+        if m < 1440 { return "\(m / 60)h ago" }
+        return "\(m / 1440)d ago"
     }
 }
